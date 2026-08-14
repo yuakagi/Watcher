@@ -122,6 +122,9 @@ def add_distribution_columns(df: pd.DataFrame) -> pd.DataFrame:
 def add_update_period_column(df: pd.DataFrame) -> pd.DataFrame:
     """Add a column for update period.
 
+    If no update period was given when the dataset was created, no record is marked
+    as belonging to the update period.
+
     Args:
         df (pd.DataFrame): Dataframe to be processed.
     Returns:
@@ -133,8 +136,13 @@ def add_update_period_column(df: pd.DataFrame) -> pd.DataFrame:
 
     # Add columns to identify temporal distribution
     df[config.COL_TIMESTAMP] = pd.to_datetime(df[config.COL_TIMESTAMP])
-    update_period_mask = df[config.COL_TIMESTAMP].between(update_start, update_end)
-    df.loc[:, config.COL_UPDATE_PERIOD] = update_period_mask.astype(int)
+    if (update_start is None) or (update_end is None):
+        # The update period is optional. Timestamps cannot be compared with None,
+        # so mark no record instead of building a mask.
+        df.loc[:, config.COL_UPDATE_PERIOD] = 0
+    else:
+        update_period_mask = df[config.COL_TIMESTAMP].between(update_start, update_end)
+        df.loc[:, config.COL_UPDATE_PERIOD] = update_period_mask.astype(int)
 
     return df
 

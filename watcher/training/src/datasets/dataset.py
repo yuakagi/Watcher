@@ -33,6 +33,15 @@ class TimelineDataset(Dataset):
         # Load metadata
         metadata_path = os.path.join(data_dir, config.TRAJECTORY_METADATA)
         metadata = pd.read_pickle(metadata_path)
+        if metadata.empty:
+            raise ValueError(
+                f"No timeline data is found in '{data_dir}'. "
+                "This data group was created empty during preprocessing, which happens "
+                "when no patient meets the minimum timeline length within the relevant "
+                "period. Review 'train_size', 'val_size', 'train_period', 'test_period' "
+                "and 'update_period' passed to 'create_dataset()', and recreate the "
+                "dataset before training."
+            )
         bundle_dir = os.path.join(data_dir, config.DIR_TRAJECTORY_BUNDLES)
         if not bundle_dir.endswith("/"):
             bundle_dir += "/"

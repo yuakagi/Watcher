@@ -298,6 +298,48 @@ def _create_timeline_matrices(
     return process_analytics
 
 
+def _warn_empty_data_group(
+    flag: Literal["train", "validation", "test", "update_train", "update_validation"],
+    output_dir: str,
+) -> None:
+    """Prints a warning that a data group was created without any patient.
+
+    Args:
+        flag (Literal["train", "validation", "test", "update_train", "update_validation"]):
+            Data handling mode of the empty data group.
+        output_dir (str): Directory in which the empty data group was saved.
+    """
+    # Find the period that determines the inclusion of patients
+    if flag in ["update_train", "update_validation"]:
+        period_name = "update period"
+        period_start = get_settings("UPDATE_PERIOD_START")
+        period_end = get_settings("UPDATE_PERIOD_END")
+    elif flag == "test":
+        period_name = "test period"
+        period_start = get_settings("TEST_PERIOD_START")
+        period_end = get_settings("TEST_PERIOD_END")
+    else:
+        period_name = "train period"
+        period_start = get_settings("TRAIN_PERIOD_START")
+        period_end = get_settings("TRAIN_PERIOD_END")
+    if (period_start is None) or (period_end is None):
+        period_description = f"no {period_name} was given"
+    else:
+        period_description = f"the {period_name} is {period_start} - {period_end}"
+
+    min_length = get_settings("MIN_TRAJECTORY_LENGTH")
+    print(
+        f"WARNING: No patient was included in the '{flag}' data group.\n"
+        f"    Every patient was excluded because {period_description}, and none of them "
+        f"has enough records within it to reach the minimum timeline length "
+        f"({min_length} rows, of which {config.DEMOGRAPHIC_ROWS} are demographic rows).\n"
+        f"    The data group is saved empty in '{output_dir}' so that the dataset keeps "
+        f"a consistent layout, but training cannot use it.\n"
+        f"    Review the period arguments and 'train_size'/'val_size' passed to "
+        f"'create_dataset()' if this is unexpected."
+    )
+
+
 def create_timeline_matrices():
     """Creates patient timeline matrices and their related data series, and save them.
     The main products are a set of timeline data (timeline bundles) and its metadata table (pd.DataFrame), and
@@ -387,42 +429,60 @@ def create_timeline_matrices():
         if get_settings("DEBUG_MODE"):
             labelled_files = labelled_files[0 : get_settings("DEBUG_CHUNKS")]
         if labelled_files:
+            # Create the temporary bundle directory in advance.
+            # Child processes only create it when they actually save a bundle, and a
+            # data group can legitimately end up with no patient at all (for example,
+            # when no patient has a record within the update period). Creating it here
+            # keeps the directory swap below valid even when nothing is written.
+            os.makedirs(bundle_temp_dir, exist_ok=True)
+
             # Execute parallelism
             max_workers = get_settings("MAX_WORKERS")
             manager = Manager()
-            shared_data_num = manager.Value("i", 0)  # <- Shared among workers
-            lock = manager.Lock()
-            stats_list = []
-            with ProcessPoolExecutor(max_workers=max_workers) as executor:
-                futures = [
-                    executor.submit(
-                        _create_timeline_matrices,
-                        file=file,
-                        shared_data_num=shared_data_num,
-                        categorical_dim=categorical_dim,
-                        flag=flag,
-                        bundle_temp_dir=bundle_temp_dir,
-                        dsc_idx=dsc_idx,
-                        eot_idx=eot_idx,
-                        lab_code_token_idx=lab_code_token_idx,
-                        dsc_death_idx=dsc_death_idx,
-                        lock=lock,
-                    )
-                    for file in labelled_files
-                ]
+            try:
+                shared_data_num = manager.Value("i", 0)  # <- Shared among workers
+                lock = manager.Lock()
+                stats_list = []
+                with ProcessPoolExecutor(max_workers=max_workers) as executor:
+                    futures = [
+                        executor.submit(
+                            _create_timeline_matrices,
+                            file=file,
+                            shared_data_num=shared_data_num,
+                            categorical_dim=categorical_dim,
+                            flag=flag,
+                            bundle_temp_dir=bundle_temp_dir,
+                            dsc_idx=dsc_idx,
+                            eot_idx=eot_idx,
+                            lab_code_token_idx=lab_code_token_idx,
+                            dsc_death_idx=dsc_death_idx,
+                            lock=lock,
+                        )
+                        for file in labelled_files
+                    ]
 
-                for future in tqdm(
-                    as_completed(futures),
-                    total=len(futures),
-                    desc="Processing tasks",
-                ):
-                    stats = future.result()
-                    stats_list.append(stats)
+                    for future in tqdm(
+                        as_completed(futures),
+                        total=len(futures),
+                        desc="Processing tasks",
+                    ):
+                        stats = future.result()
+                        stats_list.append(stats)
 
-            # Tally stats
-            final_stats = tally_stats(stats_list)
+                # Tally stats
+                final_stats = tally_stats(stats_list)
+            finally:
+                manager.shutdown()
 
-            # Clear existing files and move new files
+            # Clear existing files and move new files.
+            # The new bundles are complete by this point, so the existing outputs are
+            # only destroyed once their replacement is ready to be moved in.
+            if not os.path.isdir(bundle_temp_dir):
+                raise FileNotFoundError(
+                    f"The temporary bundle directory '{bundle_temp_dir}' is missing "
+                    f"after processing '{flag}'. The existing data in '{output_dir}' "
+                    "is left untouched."
+                )
             shutil.rmtree(output_dir)
             os.mkdir(output_dir)
             shutil.move(bundle_temp_dir, bundle_dir)
@@ -447,7 +507,11 @@ def create_timeline_matrices():
             with open(json_path, "w", encoding="utf-8") as f:
                 json.dump(analytics, f, indent=2)
 
-            manager.shutdown()
+            # Warn loudly if this data group ended up empty. The files above are still
+            # written so that the dataset keeps a consistent layout, but training on
+            # this data group is not possible.
+            if metadata.empty:
+                _warn_empty_data_group(flag=flag, output_dir=output_dir)
 
         else:
             print("No valid files are found. This step is skipped.")
