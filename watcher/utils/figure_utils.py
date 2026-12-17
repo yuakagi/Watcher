@@ -12,6 +12,7 @@ import matplotlib.pyplot as plt
 from mpl_toolkits.axes_grid1 import make_axes_locatable
 import seaborn as sns
 from .paletes import CUSTOM_PALETTES
+from .stats_utils import cluster_bootstrap_indexes
 
 
 def cm_to_inch(cm: float):
@@ -100,7 +101,8 @@ def _roc(y: np.ndarray, t: np.ndarray, thresholds: np.ndarray, epsilon: float = 
     fpr = np.divide(fp, fp + tn + epsilon)
     # Compute auc
     df = pd.DataFrame({"fpr": fpr, "tpr": tpr})
-    df = df.sort_values("fpr")
+    # NOTE: Sort by tpr as well, so that points sharing an fpr are in order.
+    df = df.sort_values(["fpr", "tpr"], kind="stable")
     df["base"] = (df["fpr"] - df["fpr"].shift(1)).fillna(0)
     df["shifted tpr"] = df["tpr"].shift(1, fill_value=0)
     df["higher height"] = df[["tpr", "shifted tpr"]].max(axis=1)
@@ -115,12 +117,61 @@ def _roc(y: np.ndarray, t: np.ndarray, thresholds: np.ndarray, epsilon: float = 
     return fpr, tpr, auc
 
 
-def _boot_roc(y: np.ndarray, t: np.ndarray, thresholds: np.ndarray):
-    """Computes ROC and AUROC by non-parametric bootstrapping."""
-    n_items = y.shape[0]
-    indexes = np.arange(0, n_items)
-    # Non-parametric bootstrapping
-    resampled_idx = np.random.choice(indexes, size=n_items, replace=True)
+def _thresholds_for(y: np.ndarray, n_thresholds: int = None):
+    """Gets the thresholds to evaluate a curve at.
+
+    Args:
+        y (np.ndarray): Predicted values, already sorted.
+        n_thresholds (int): How many evenly spaced thresholds to use, or None
+            for every distinct value of y.
+
+    Returns:
+        thresholds (np.ndarray): One threshold per point of the curve.
+
+    NOTE:
+        Use None for reported values. With an evenly spaced grid, predictions
+        concentrated near zero (e.g., rare outcomes) get only a few thresholds,
+        and the AUROC is underestimated. With every distinct value, the AUROC
+        equals the rank-based (Mann-Whitney) value.
+    """
+    if n_thresholds is None:
+        # The last point is the end of the curve, where nothing is positive
+        return np.concatenate([np.unique(y), [y.max() + 1e-8]])
+    return np.linspace(y.min() - 1e-8, y.max() + 1e-8, n_thresholds)
+
+
+def _as_cluster_id_list(cluster_ids, n_curves: int) -> list:
+    """Normalises cluster identifiers to one entry per plotted curve.
+
+    NOTE:
+        A list is read as one entry per curve only when every entry is itself
+        a sequence. Otherwise, it is one set of identifiers shared by all curves.
+
+    Args:
+        cluster_ids: None, one set of identifiers shared by every curve, or a
+            list with one set per curve.
+        n_curves (int): How many curves are being plotted.
+
+    Returns:
+        list: One entry per curve, each a set of identifiers or None.
+    """
+    if cluster_ids is None:
+        return [None] * n_curves
+    if isinstance(cluster_ids, (list, tuple)) and all(
+        np.ndim(c) == 1 for c in cluster_ids
+    ):
+        if len(cluster_ids) != n_curves:
+            raise ValueError(
+                f"cluster_ids has {len(cluster_ids)} sets for {n_curves} curves."
+            )
+        return list(cluster_ids)
+    return [np.asarray(cluster_ids)] * n_curves  # <- one set, shared
+
+
+def _boot_roc(
+    y: np.ndarray, t: np.ndarray, thresholds: np.ndarray, resampled_idx: np.ndarray
+):
+    """Computes AUROC on one bootstrap replicate drawn by the caller."""
     resampled_y = y[resampled_idx]
     resampled_t = t[resampled_idx]
     sorted_new_idx = resampled_y.argsort()
@@ -133,13 +184,24 @@ def _boot_roc(y: np.ndarray, t: np.ndarray, thresholds: np.ndarray):
 def roc(
     y: list | np.ndarray,
     t: list | np.ndarray,
-    n_thresholds: int = 100,
+    n_thresholds: int = None,
     percentile: int = 95,
     n_resampling: int = 100,
     max_workers: int = 1,
     epsilon: float = 1e-8,
+    cluster_ids: np.ndarray = None,
+    seed: int = None,
 ):
-    """Computes ROC and AUROC."""
+    """Computes ROC and AUROC.
+
+    Args:
+        n_thresholds (int): Number of evenly spaced thresholds, or None (default)
+            for every distinct value of y. See _thresholds_for.
+        cluster_ids (np.ndarray): One cluster identifier per row (e.g., patient
+            ID), in the same order as y and t. If given, the bootstrap resamples
+            clusters instead of rows.
+        seed (int): Seed for the bootstrap.
+    """
     if not isinstance(y, np.ndarray):
         y = np.array(y)
     if not isinstance(t, np.ndarray):
@@ -147,7 +209,10 @@ def roc(
     sorted_index = y.argsort()
     y = y[sorted_index]
     t = t[sorted_index]
-    thresholds = np.linspace(y.min() - 1e-8, y.max() + 1e-8, n_thresholds)
+    # NOTE: Cluster IDs must be sorted together with y and t
+    if cluster_ids is not None:
+        cluster_ids = np.asarray(cluster_ids)[sorted_index]
+    thresholds = _thresholds_for(y, n_thresholds)
 
     # Compute the raw auc value
     raw_fpr, raw_tpr, raw_auc = _roc(y, t, thresholds)
@@ -157,16 +222,27 @@ def roc(
         lower_p = (100 - percentile) / 2
         upper_p = 100 - lower_p
         boot_auc_list = []
-        with ProcessPoolExecutor(max_workers=max_workers) as executor:
-            futures = [
-                executor.submit(_boot_roc, y, t, thresholds)
-                for _ in range(n_resampling)
-            ]
-            for future in tqdm(
-                as_completed(futures), desc="Bootstrapping ROC", total=n_resampling
-            ):
-                boot_auc = future.result()
-                boot_auc_list.append(boot_auc)
+        replicates = cluster_bootstrap_indexes(
+            y.shape[0],
+            cluster_ids=cluster_ids,
+            n_resampling=n_resampling,
+            seed=seed,
+        )
+        if max_workers is None or max_workers > 1:
+            with ProcessPoolExecutor(max_workers=max_workers) as executor:
+                futures = [
+                    executor.submit(_boot_roc, y, t, thresholds, idx)
+                    for idx in replicates
+                ]
+                for future in tqdm(
+                    as_completed(futures), desc="Bootstrapping ROC", total=n_resampling
+                ):
+                    boot_auc = future.result()
+                    boot_auc_list.append(boot_auc)
+        else:
+            # NOTE: No process pool for a single worker (avoids pickling y and t)
+            for idx in tqdm(replicates, desc="Bootstrapping ROC", total=n_resampling):
+                boot_auc_list.append(_boot_roc(y, t, thresholds, idx))
 
         # Finalize results
         boot_aucs = np.array(boot_auc_list)
@@ -236,19 +312,29 @@ def plot_roc(
     ts: list[np.ndarray] | np.ndarray,
     labels: list[str],
     ax,
-    n_thresholds: int = 100,
+    n_thresholds: int = None,
     percentile: int = 95,
     n_resampling: int = 100,
     colors: list[str] | None = None,
     alphas: list[float] | None = None,
     verbose: bool = True,
+    cluster_ids: list | np.ndarray = None,
+    seed: int = None,
 ):
-    """Plots ROC with AUROC, computing 95%CI by non-parametric bootstrapping."""
+    """Plots ROC with AUROC, computing 95%CI by non-parametric bootstrapping.
+
+    Args:
+        cluster_ids (list | np.ndarray): Cluster identifiers (e.g., patient IDs),
+            either a single array or one per curve. If given, the bootstrap
+            resamples clusters instead of rows.
+        seed (int): Seed for the bootstrap, shared by all curves.
+    """
     # Check args
     if isinstance(ys, np.ndarray):
         ys = [ys]
     if isinstance(ts, np.ndarray):
         ts = [ts]
+    cluster_ids = _as_cluster_id_list(cluster_ids, len(ys))
     # Line for random guess
     ax.plot(
         [0, 1],
@@ -268,13 +354,17 @@ def plot_roc(
 
     # Plot lines
     final_stats = {}
-    for y, t, label, color, alpha in zip(ys, ts, labels, colors, alphas):
+    for y, t, label, color, alpha, cids in zip(
+        ys, ts, labels, colors, alphas, cluster_ids
+    ):
         raw_fpr, raw_tpr, auc, stats = roc(
             y=y,
             t=t,
             n_thresholds=n_thresholds,
             percentile=percentile,
             n_resampling=n_resampling,
+            cluster_ids=cids,
+            seed=seed,
         )
 
         # AUC
@@ -354,7 +444,8 @@ def _pr(
     df = df.dropna(
         subset=["rc", "pr"]
     )  # Drop any threshold where either precision or recall is NaN
-    df = df.sort_values("rc")
+    # NOTE: At equal recall, the higher precision comes first.
+    df = df.sort_values(["rc", "pr"], ascending=[True, False], kind="stable")
     df["base"] = (df["rc"] - df["rc"].shift(1)).fillna(0)
     df["shifted pr"] = df["pr"].shift(1, fill_value=0)
     df["higher height"] = df[["pr", "shifted pr"]].max(axis=1)
@@ -375,11 +466,10 @@ def _pr(
     return recalls, precisions, auc
 
 
-def _boot_pr(y: np.ndarray, t: np.ndarray, thresholds: np.ndarray) -> float:
-    n_items = y.shape[0]
-    indexes = np.arange(0, n_items)
-    # Non-parametric bootstrapping
-    resampled_idx = np.random.choice(indexes, size=n_items, replace=True)
+def _boot_pr(
+    y: np.ndarray, t: np.ndarray, thresholds: np.ndarray, resampled_idx: np.ndarray
+) -> float:
+    """Computes AUPRC on one bootstrap replicate drawn by the caller."""
     resampled_y = y[resampled_idx]
     resampled_t = t[resampled_idx]
     sorted_new_idx = resampled_y.argsort()
@@ -392,14 +482,23 @@ def _boot_pr(y: np.ndarray, t: np.ndarray, thresholds: np.ndarray) -> float:
 def pr(
     y: list | np.ndarray,
     t: list | np.ndarray,
-    n_thresholds: int = 100,
+    n_thresholds: int = None,
     percentile: int = 95,
     n_resampling: int = 100,
     max_workers: int = 1,
+    cluster_ids: np.ndarray = None,
+    seed: int = None,
 ):
-    """Computes PR curve."""
-    if n_thresholds is None:
-        n_thresholds = 100
+    """Computes PR curve.
+
+    Args:
+        n_thresholds (int): Number of evenly spaced thresholds, or None (default)
+            for every distinct value of y. See _thresholds_for.
+        cluster_ids (np.ndarray): One cluster identifier per row (e.g., patient
+            ID), in the same order as y and t. If given, the bootstrap resamples
+            clusters instead of rows.
+        seed (int): Seed for the bootstrap.
+    """
     if not isinstance(y, np.ndarray):
         y = np.array(y)
     if not isinstance(t, np.ndarray):
@@ -407,8 +506,11 @@ def pr(
     sorted_index = y.argsort()
     y = y[sorted_index]
     t = t[sorted_index]
+    # NOTE: Cluster IDs must be sorted together with y and t
+    if cluster_ids is not None:
+        cluster_ids = np.asarray(cluster_ids)[sorted_index]
     # Thresholds to cover the whole range of y
-    thresholds = np.linspace(y.min() - 1e-8, y.max() + 1e-8, n_thresholds)
+    thresholds = _thresholds_for(y, n_thresholds)
     # PR curve
     raw_recalls, raw_precisions, raw_auc = _pr(y, t, thresholds)
 
@@ -417,15 +519,27 @@ def pr(
         lower_p = (100 - percentile) / 2
         upper_p = 100 - lower_p
         boot_auc_list = []
-        with ProcessPoolExecutor(max_workers=max_workers) as executor:
-            futures = [
-                executor.submit(_boot_pr, y, t, thresholds) for _ in range(n_resampling)
-            ]
-            for future in tqdm(
-                as_completed(futures), desc="Bootstrapping PR", total=n_resampling
-            ):
-                boot_auc = future.result()
-                boot_auc_list.append(boot_auc)
+        replicates = cluster_bootstrap_indexes(
+            y.shape[0],
+            cluster_ids=cluster_ids,
+            n_resampling=n_resampling,
+            seed=seed,
+        )
+        if max_workers is None or max_workers > 1:
+            with ProcessPoolExecutor(max_workers=max_workers) as executor:
+                futures = [
+                    executor.submit(_boot_pr, y, t, thresholds, idx)
+                    for idx in replicates
+                ]
+                for future in tqdm(
+                    as_completed(futures), desc="Bootstrapping PR", total=n_resampling
+                ):
+                    boot_auc = future.result()
+                    boot_auc_list.append(boot_auc)
+        else:
+            # NOTE: No process pool for a single worker
+            for idx in tqdm(replicates, desc="Bootstrapping PR", total=n_resampling):
+                boot_auc_list.append(_boot_pr(y, t, thresholds, idx))
         # Finalize results
         boot_aucs = np.array(boot_auc_list)
         auc_low = np.percentile(boot_aucs, lower_p)
@@ -443,19 +557,29 @@ def plot_prc(
     ts: list[np.ndarray] | np.ndarray,
     labels: list[str],
     ax,
-    n_thresholds: int = 100,
+    n_thresholds: int = None,
     percentile: int = 95,
     n_resampling: int = 100,
     colors: list[str] | None = None,
     alphas: list[float] | None = None,
     verbose: bool = True,
+    cluster_ids: list | np.ndarray = None,
+    seed: int = None,
 ):
-    """Plots PR with AUPRC, computing 95%CI by non-parametric bootstrapping."""
+    """Plots PR with AUPRC, computing 95%CI by non-parametric bootstrapping.
+
+    Args:
+        cluster_ids (list | np.ndarray): Cluster identifiers (e.g., patient IDs),
+            either a single array or one per curve. If given, the bootstrap
+            resamples clusters instead of rows.
+        seed (int): Seed for the bootstrap, shared by all curves.
+    """
     # Check args
     if isinstance(ys, np.ndarray):
         ys = [ys]
     if isinstance(ts, np.ndarray):
         ts = [ts]
+    cluster_ids = _as_cluster_id_list(cluster_ids, len(ys))
 
     # Generate colors
     if colors is None:
@@ -466,13 +590,17 @@ def plot_prc(
         alphas = [1 for _ in range(len(colors))]
 
     # Plot lines
-    for y, t, label, color, alpha in zip(ys, ts, labels, colors, alphas):
+    for y, t, label, color, alpha, cids in zip(
+        ys, ts, labels, colors, alphas, cluster_ids
+    ):
         raw_recalls, raw_precisions, auc = pr(
             y=y,
             t=t,
             n_thresholds=n_thresholds,
             percentile=percentile,
             n_resampling=n_resampling,
+            cluster_ids=cids,
+            seed=seed,
         )
 
         # AUC
@@ -568,21 +696,56 @@ def _compute_calib_bins(
     return pred_proba, true_freq
 
 
-def _quantify_calibration(y: np.ndarray, t: np.ndarray):
+def _quantify_calibration(
+    y: np.ndarray, t: np.ndarray, n_sim: int = None, y_expected: np.ndarray = None
+):
     """Quantifies calibration metrics for a given set of predicted probabilities and observed outcomes.
     Args:
         y (np.ndarray): Predicted probabilities (values between 0 and 1).
         t (np.ndarray): Observed binary outcomes (0 or 1).
+        n_sim (int): Number of simulations behind each probability in y. If
+            given, the logit is taken after a continuity correction instead of
+            clipping.
     Returns:
         tuple: A tuple containing:
             - o_e_ratio (float): O/E ratio.
             - calibration_in_the_large (float): Calibration-in-the-large.
             - slope (float): Calibration slope.
             - intercept (float): Calibration intercept.
+
+    NOTE:
+        Monte Carlo probabilities are k/n_sim, and k = 0 has no logit. Clipping
+        them to eps flattens the slope depending on eps, so pass n_sim to use
+        (k + 0.5) / (n_sim + 1) instead. The counts are recovered by
+        rint(y * n_sim), so n_sim must be < 5,000 with the 1e-4 clip in calib().
     """
     # Transform y to logit scale safely
     eps = 1e-10
-    y_safe = np.clip(y, eps, 1 - eps)
+    if n_sim:
+        if n_sim <= 0:
+            raise ValueError(f"n_sim must be positive, got {n_sim}.")
+        n_event = np.rint(y * n_sim)  # <- counts
+        # Rows that are not k/n_sim (allows for the 1e-4 clip in calib())
+        off_grid = np.abs(y * n_sim - n_event) > 0.1
+        share_off_grid = off_grid.mean()
+        if share_off_grid <= 0.001:
+            y_safe = (n_event + 0.5) / (n_sim + 1)  # <- continuity correction
+            if off_grid.any():
+                print(
+                    f"[Note] {off_grid.sum()} of {y.size} values are not "
+                    f"proportions of {n_sim} draws; the nearest count is used "
+                    "for those."
+                )
+        else:
+            print(
+                f"[Warning] y does not look like proportions of {n_sim} draws "
+                f"({share_off_grid:.1%} of values are off the grid). "
+                "Clipping instead."
+            )
+            y_safe = np.clip(y, eps, 1 - eps)
+    else:
+        y_safe = np.clip(y, eps, 1 - eps)
+    # NOTE: The correction applies to the logit only. O/E uses the raw y.
     y_logit = np.log(y_safe / (1 - y_safe))
     try:
         # Compute CITL
@@ -606,7 +769,9 @@ def _quantify_calibration(y: np.ndarray, t: np.ndarray):
     intercept = result.params[0]
     slope = result.params[1]
     # Compute O/E
-    o_e_ratio = t.sum() / y.sum()
+    if y_expected is None:
+        y_expected = y
+    o_e_ratio = t.sum() / y_expected.sum()
     return o_e_ratio, calibration_in_the_large, slope, intercept
 
 
@@ -618,18 +783,21 @@ def _boot_calib(
     bin_lower_lims: np.ndarray,
     bin_upper_lims: np.ndarray,
     loess_kw: dict,
+    resampled_idx: np.ndarray,
+    n_sim: int = None,
+    y_expected: np.ndarray = None,
 ):
-    n_items = y.shape[0]
-    indexes = np.arange(0, n_items)
-    # Non-parametric bootstrapping
-    resampled_idx = np.random.choice(indexes, size=n_items, replace=True)
+    """Computes calibration on one bootstrap replicate drawn by the caller."""
     resampled_y = y[resampled_idx]
     resampled_t = t[resampled_idx]
     sorted_new_idx = resampled_y.argsort()
     resampled_y = resampled_y[sorted_new_idx]
     resampled_t = resampled_t[sorted_new_idx]
+    resampled_expected = None
+    if y_expected is not None:
+        resampled_expected = y_expected[resampled_idx][sorted_new_idx]
     # Apply extremely small values to y in order to keep the array increasing
-    resampled_y = resampled_y + np.linspace(0, 1e-10, n_items)
+    resampled_y = resampled_y + np.linspace(0, 1e-10, resampled_y.shape[0])
     # Loess
     if np.allclose(resampled_y, resampled_y[0]):
         # loess_ys = np.full_like(loess_xs, np.nan)
@@ -652,7 +820,7 @@ def _boot_calib(
     )
     # Quantify
     o_e_ratio, calibration_in_the_large, slope, intercept = _quantify_calibration(
-        resampled_y, resampled_t
+        resampled_y, resampled_t, n_sim=n_sim, y_expected=resampled_expected
     )
     return loess_ys, calib_y, o_e_ratio, calibration_in_the_large, slope, intercept
 
@@ -665,14 +833,27 @@ def calib(
     percentile: int = 95,
     n_resampling: int = 100,
     max_workers: int = 1,
+    n_sim: int = None,
+    cluster_ids: np.ndarray = None,
+    seed: int = None,
 ):
-    """Computes calibration curve"""
+    """Computes calibration curve
+
+    Args:
+        n_sim (int): Number of simulations behind each probability in y, for
+            Monte Carlo probabilities (see _quantify_calibration). Must be < 5,000.
+        cluster_ids (np.ndarray): One cluster identifier per row (e.g., patient
+            ID), in the same order as y and t. If given, the bootstrap resamples
+            clusters instead of rows.
+        seed (int): Seed for the bootstrap.
+    """
 
     # Initialize
     if not isinstance(y, np.ndarray):
         y = np.array(y)
     if not isinstance(t, np.ndarray):
         t = np.array(t)
+    y_expected = y.astype(float)
     # Clip once, immediately, and use this everywhere
     eps = 1e-4
     y = np.clip(y, eps, 1 - eps)
@@ -680,9 +861,15 @@ def calib(
     sorted_index = y.argsort()
     y = y[sorted_index]
     t = t[sorted_index]
+    y_expected = y_expected[sorted_index]
     # Remove NaNs and Infs
     valid_mask = ~np.isnan(y) & ~np.isnan(t) & ~np.isinf(y) & ~np.isinf(t)
     y_clean, t_clean = y[valid_mask], t[valid_mask]
+    expected_clean = y_expected[valid_mask]
+    # NOTE: Cluster IDs must be sorted and masked together with y and t
+    cluster_clean = None
+    if cluster_ids is not None:
+        cluster_clean = np.asarray(cluster_ids)[sorted_index][valid_mask]
     # Count items
     loess_xs = np.arange(y_clean.min(), y_clean.max(), 0.005)
     interval = 1 / n_bins
@@ -710,7 +897,7 @@ def calib(
             warnings.simplefilter("ignore", RuntimeWarning)
             raw_loess_ys = lowess(endog=t_clean, exog=y_clean, **loess_kw)
     o_e_ratio, calibration_in_the_large, slope, intercept = _quantify_calibration(
-        y_clean, t_clean
+        y_clean, t_clean, n_sim=n_sim, y_expected=expected_clean
     )
     bins_df.loc[raw_calib_xs, "raw"] = raw_calib_ys
     loess_df.loc[loess_xs, "raw"] = raw_loess_ys
@@ -725,32 +912,67 @@ def calib(
     loess_array = np.zeros((loess_xs.shape[0], n_resampling))
     calib_array = np.zeros((n_bins, n_resampling))
     quant_array = np.zeros((len(quant_idx), n_resampling))
-    with ProcessPoolExecutor(max_workers=max_workers) as executor:
-        futures = [
-            executor.submit(
-                _boot_calib,
-                loess_xs,
-                y_clean,
-                t_clean,
-                bin_center_vals,
-                bin_lower_lims,
-                bin_upper_lims,
-                loess_kw,
-            )
-            for _ in range(n_resampling)
-        ]
-        for i, future in tqdm(
-            enumerate(as_completed(futures)),
-            desc="Bootstrapping calibration",
-            total=n_resampling,
+    replicates = cluster_bootstrap_indexes(
+        y_clean.shape[0],
+        cluster_ids=cluster_clean,
+        n_resampling=n_resampling,
+        seed=seed,
+    )
+
+    def _collect(i, result):
+        """Stores one replicate's results in the arrays above."""
+        loess_ys, calib_y, o_e_ratio, calibration_in_the_large, slope, intercept = (
+            result
+        )
+        loess_array[:, i] = loess_ys
+        calib_array[:, i] = calib_y
+        quant_array[:, i] = np.array(
+            [o_e_ratio, calibration_in_the_large, slope, intercept]
+        )
+
+    if max_workers is None or max_workers > 1:
+        with ProcessPoolExecutor(max_workers=max_workers) as executor:
+            futures = [
+                executor.submit(
+                    _boot_calib,
+                    loess_xs,
+                    y_clean,
+                    t_clean,
+                    bin_center_vals,
+                    bin_lower_lims,
+                    bin_upper_lims,
+                    loess_kw,
+                    idx,
+                    n_sim,
+                    expected_clean,
+                )
+                for idx in replicates
+            ]
+            for i, future in tqdm(
+                enumerate(as_completed(futures)),
+                desc="Bootstrapping calibration",
+                total=n_resampling,
+            ):
+                _collect(i, future.result())
+    else:
+        # NOTE: No process pool for a single worker
+        for i, idx in enumerate(
+            tqdm(replicates, desc="Bootstrapping calibration", total=n_resampling)
         ):
-            loess_ys, calib_y, o_e_ratio, calibration_in_the_large, slope, intercept = (
-                future.result()
-            )
-            loess_array[:, i] = loess_ys
-            calib_array[:, i] = calib_y
-            quant_array[:, i] = np.array(
-                [o_e_ratio, calibration_in_the_large, slope, intercept]
+            _collect(
+                i,
+                _boot_calib(
+                    loess_xs,
+                    y_clean,
+                    t_clean,
+                    bin_center_vals,
+                    bin_lower_lims,
+                    bin_upper_lims,
+                    loess_kw,
+                    idx,
+                    n_sim,
+                    expected_clean,
+                ),
             )
 
     # Stats
@@ -971,14 +1193,27 @@ def plot_calibration(
     loess_frac: float = 0.5,
     percentile: int = 95,
     n_resampling: int = 1000,
+    n_sim: int = None,
+    cluster_ids: list | np.ndarray = None,
+    seed: int = None,
 ):
-    """Plots calibration curve with metrics"""
+    """Plots calibration curve with metrics
+
+    Args:
+        n_sim (int): Number of simulations behind each probability in ys, for
+            Monte Carlo probabilities (see _quantify_calibration).
+        cluster_ids (list | np.ndarray): Cluster identifiers (e.g., patient IDs),
+            either a single array or one per curve. If given, the bootstrap
+            resamples clusters instead of rows.
+        seed (int): Seed for the bootstrap, shared by all curves.
+    """
 
     # Check args
     if isinstance(ys, np.ndarray):
         ys = [ys]
     if isinstance(ts, np.ndarray):
         ts = [ts]
+    cluster_ids = _as_cluster_id_list(cluster_ids, len(ys))
 
     # Plot the ideal line
     ax.plot(
@@ -1003,7 +1238,9 @@ def plot_calibration(
         colors = plt.cm.plasma(np.linspace(1, 0, num_lines))
         colors = colors[1:-1]
 
-    for i, (y, t, label, color) in enumerate(zip(ys, ts, labels, colors)):
+    for i, (y, t, label, color, cids) in enumerate(
+        zip(ys, ts, labels, colors, cluster_ids)
+    ):
         if not (plot_last_only and i != len(ys) - 1):
             # Compute plotted values and metrics
             loess, bins, quants = calib(
@@ -1013,6 +1250,9 @@ def plot_calibration(
                 loess_frac=loess_frac,
                 n_resampling=n_resampling,
                 percentile=percentile,
+                n_sim=n_sim,
+                cluster_ids=cids,
+                seed=seed,
             )
             ax, ax_hist = plot_one_calib(
                 loess=loess,
